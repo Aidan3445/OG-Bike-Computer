@@ -146,7 +146,9 @@ class WorkoutManager: NSObject, ObservableObject {
     var displayTimer: Timer?
     var workoutStartDate: Date?
     /// Set once when the ride first starts. Elapsed time counts from it, holds included.
-    var initialRideStartDate: Date?
+    var initialRideStartDate: Date? {
+        didSet { if let initialRideStartDate { RouteRainbow.setRideStart(initialRideStartDate) } }
+    }
 
     /// Session states this device just asked for, so the delegate can tell
     /// them apart from changes made on the phone. They expire so a call that

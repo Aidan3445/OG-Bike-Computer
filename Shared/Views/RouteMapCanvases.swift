@@ -114,9 +114,19 @@ enum RouteRainbow {
         distance / routeWavelength(defaultZoom: defaultZoom)
     }
 
+    /// Where the rainbow starts on the color wheel. Random until a ride sets
+    /// it, then taken from the ride's start time so every ride starts on its
+    /// own color and keeps it if the app relaunches mid-ride.
+    private(set) static var hueOffset = Double.random(in: 0..<1)
+
+    static func setRideStart(_ date: Date) {
+        // Golden ratio spreads rides started close together far apart on the wheel.
+        hueOffset = (date.timeIntervalSinceReferenceDate * 0.618_033_988_75).truncatingRemainder(dividingBy: 1)
+    }
+
     /// `dimmed` is the far route line's color, darker but still opaque.
     static func color(cycle: Double, dimmed: Bool = false) -> Color {
-        var hue = cycle.truncatingRemainder(dividingBy: 1)
+        var hue = (cycle + hueOffset).truncatingRemainder(dividingBy: 1)
         if hue < 0 { hue += 1 }
         return Color(hue: hue, saturation: 0.85, brightness: dimmed ? 0.5 : 1)
     }
@@ -159,6 +169,7 @@ enum RouteRainbow {
         let start: Date?
         let count: Int
         let stepsPerCycle: Int
+        let hueOffset: Double
     }
 
     private static var trailSegmentsKey: TrailKey?
@@ -167,7 +178,8 @@ enum RouteRainbow {
     /// Free-ride trail as MapKit polylines, one per small step of hue, thinned
     /// to about 500 points like the canvas. Only rebuilt when the trail grows.
     static func trailMapSegments(_ trail: [CLLocation], stepsPerCycle: Int = 24) -> [MapSegment] {
-        let key = TrailKey(start: trail.first?.timestamp, count: trail.count, stepsPerCycle: stepsPerCycle)
+        let key = TrailKey(start: trail.first?.timestamp, count: trail.count, stepsPerCycle: stepsPerCycle,
+                           hueOffset: hueOffset)
         if key != trailSegmentsKey {
             cachedTrailSegments = buildTrailMapSegments(trail, stepsPerCycle: stepsPerCycle)
             trailSegmentsKey = key

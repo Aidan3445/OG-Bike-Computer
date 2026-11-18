@@ -657,7 +657,7 @@ private enum RouteLineMapCache {
     private static let farStepsPerCycle = 32
 
     private static func key(_ route: ProcessedRoute, _ extra: Double...) -> [Double] {
-        [Double(route.points.count), route.points.last?.distanceFromStart ?? 0] + extra
+        [Double(route.points.count), route.points.last?.distanceFromStart ?? 0, RouteRainbow.hueOffset] + extra
     }
 
     static func coordinates(for route: ProcessedRoute) -> [CLLocationCoordinate2D] {
