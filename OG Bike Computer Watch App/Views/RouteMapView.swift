@@ -410,25 +410,11 @@ private struct FreeRideMap: View, Equatable {
     var body: some View {
         let _ = ResourceMonitor.shared.noteFreeRideMapBody()
         if let frame = FreeRideFrame(trail: trail, current: current) {
-            let span = MKCoordinateSpan(
-                latitudeDelta: (frame.maxLat - frame.minLat) * 1.3,
-                longitudeDelta: (frame.maxLon - frame.minLon) * 1.3)
-            Map(position: .constant(.region(MKCoordinateRegion(center: frame.center, span: span))),
-                interactionModes: []) {
+            Map(position: .constant(.region(Self.region(for: frame))), interactionModes: []) {
                 // No trail until the ride sets off, just the rider.
-                if trail.count >= 2 {
-                    if color == .rainbow {
-                        ForEach(RouteRainbow.trailMapSegments(trail), id: \.id) { segment in
-                            MapPolyline(coordinates: segment.coordinates)
-                                .stroke(segment.color, style: .roundedLine(3))
-                        }
-                    } else {
-                        let every = max(1, trail.count / 500)
-                        let coordinates = Swift.stride(from: 0, to: trail.count, by: every)
-                            .map { trail[$0].coordinate } + [trail[trail.count - 1].coordinate]
-                        MapPolyline(coordinates: coordinates)
-                            .stroke(color.color, style: .roundedLine(3))
-                    }
+                ForEach(FreeRideTrail.segments(trail, color: color), id: \.id) { segment in
+                    MapPolyline(coordinates: segment.coordinates)
+                        .stroke(segment.color, style: .roundedLine(3))
                 }
                 if let current {
                     Annotation("", coordinate: current.coordinate, anchor: .center) {
@@ -443,6 +429,25 @@ private struct FreeRideMap: View, Equatable {
             .mapControlVisibility(.hidden)
             .allowsHitTesting(false)
         }
+    }
+
+    /// The frame padded by 30%, with the span rounded up to steps of 2^(1/4)
+    /// and the center to a grid of 1/16 span. The map then only moves when
+    /// the trail outgrows it, instead of loading a slightly different view
+    /// on every fix. The 16/15 covers the center being up to 1/32 span off.
+    private static func region(for frame: FreeRideFrame) -> MKCoordinateRegion {
+        func span(_ degrees: Double) -> Double {
+            pow(2, (log2(degrees * 1.3 * 16 / 15) * 4).rounded(.up) / 4)
+        }
+        func snap(_ value: Double, _ span: Double) -> Double {
+            (value / (span / 16)).rounded() * span / 16
+        }
+        let lat = span(frame.maxLat - frame.minLat)
+        let lon = span(frame.maxLon - frame.minLon)
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: snap(frame.center.latitude, lat),
+                                           longitude: snap(frame.center.longitude, lon)),
+            span: MKCoordinateSpan(latitudeDelta: lat, longitudeDelta: lon))
     }
 }
 

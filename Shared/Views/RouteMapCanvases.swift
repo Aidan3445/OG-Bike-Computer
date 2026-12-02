@@ -165,52 +165,6 @@ enum RouteRainbow {
         }
     }
 
-    private struct TrailKey: Equatable {
-        let start: Date?
-        let count: Int
-        let stepsPerCycle: Int
-        let hueOffset: Double
-    }
-
-    private static var trailSegmentsKey: TrailKey?
-    private static var cachedTrailSegments: [MapSegment] = []
-
-    /// Free-ride trail as MapKit polylines, one per small step of hue, thinned
-    /// to about 500 points like the canvas. Only rebuilt when the trail grows.
-    static func trailMapSegments(_ trail: [CLLocation], stepsPerCycle: Int = 24) -> [MapSegment] {
-        let key = TrailKey(start: trail.first?.timestamp, count: trail.count, stepsPerCycle: stepsPerCycle,
-                           hueOffset: hueOffset)
-        if key != trailSegmentsKey {
-            cachedTrailSegments = buildTrailMapSegments(trail, stepsPerCycle: stepsPerCycle)
-            trailSegmentsKey = key
-        }
-        return cachedTrailSegments
-    }
-
-    private static func buildTrailMapSegments(_ trail: [CLLocation], stepsPerCycle: Int) -> [MapSegment] {
-        guard trail.count >= 2 else { return [] }
-        let cycles = cycles(for: trail)
-        let every = max(1, trail.count / 500)
-        var indices = Array(Swift.stride(from: 0, to: trail.count, by: every))
-        if indices.last != trail.count - 1 { indices.append(trail.count - 1) }
-        let perCycle = Double(stepsPerCycle)
-        var segments: [MapSegment] = []
-        var coordinates = [trail[indices[0]].coordinate]
-        var step = Int((cycles[indices[0]] * perCycle).rounded(.down))
-        for i in indices.dropFirst() {
-            coordinates.append(trail[i].coordinate)
-            let next = Int((cycles[i] * perCycle).rounded(.down))
-            if next != step || i == trail.count - 1 {
-                segments.append(MapSegment(
-                    id: segments.count, coordinates: coordinates,
-                    color: color(cycle: (Double(step) + 0.5) / perCycle)))
-                coordinates = [trail[i].coordinate]
-                step = next
-            }
-        }
-        return segments
-    }
-
     /// Index of the last point at or before `distance`, kept to a valid segment start.
     static func index(atOrBefore distance: Double, in points: [ProcessedPoint]) -> Int {
         var lo = 0, hi = points.count - 1
