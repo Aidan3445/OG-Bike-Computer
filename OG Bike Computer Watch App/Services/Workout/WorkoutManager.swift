@@ -184,6 +184,7 @@ class WorkoutManager: NSObject, ObservableObject {
     // MARK: - Checkpoints and trace
 
     var checkpointTimer: Timer?
+    var resignActiveObserver: NSObjectProtocol?
     var lastCheckpointLocationCount = 0
     /// Last values auto-pause worked from, for the trace.
     var traceBufferSpeedMPH: Double = 0
@@ -197,6 +198,9 @@ class WorkoutManager: NSObject, ObservableObject {
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
         locationManager.activityType = .fitness
+        // Without this, fixes stop about 12 s after the app leaves the screen,
+        // even with the workout running.
+        locationManager.allowsBackgroundLocationUpdates = true
     }
 
     func requestPermissions() {
