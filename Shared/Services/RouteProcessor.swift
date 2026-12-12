@@ -152,10 +152,10 @@ nonisolated struct RouteProcessor {
             }
         }
 
-        // Two turns within cancelPairDistance whose angles roughly
-        // cancel out (sum near zero) are noise, not real turns.
-        let cancelPairDistance: Double = 100 // meters apart
-        let cancelAngleThreshold: Double = 40 // net angle must be below this
+        // Two close turns that cancel out are a wiggle, not real turns,
+        // unless they're a jog from one street to the next.
+        let cancelPairDistance: Double = 100
+        let cancelAngleThreshold: Double = 40
 
         var filtered: [TurnPoint] = []
         var skip = false
@@ -169,8 +169,7 @@ nonisolated struct RouteProcessor {
                 let b = turnPoints[j + 1]
                 let gap = b.distanceFromStart - a.distanceFromStart
                 let netAngle = abs(a.angle + b.angle)
-                if gap <= cancelPairDistance && netAngle < cancelAngleThreshold {
-                    // Pair cancels out — skip both
+                if gap <= cancelPairDistance && netAngle < cancelAngleThreshold && !isJog(a, b) {
                     skip = true
                     continue
                 }
@@ -178,6 +177,17 @@ nonisolated struct RouteProcessor {
             filtered.append(turnPoints[j])
         }
         return filtered
+    }
+
+    /// A right then a left (or the reverse) onto a parallel street. Both turns
+    /// are full turns and the leg between them is straight. GPS and drawing
+    /// wiggles have at least one slight turn, or wander between the two.
+    private static func isJog(_ a: TurnPoint, _ b: TurnPoint) -> Bool {
+        let jogTurnAngle: Double = 60
+        guard abs(a.angle) >= jogTurnAngle, abs(b.angle) >= jogTurnAngle else { return false }
+        let chord = CLLocation(latitude: a.coordinate.latitude, longitude: a.coordinate.longitude)
+            .distance(from: CLLocation(latitude: b.coordinate.latitude, longitude: b.coordinate.longitude))
+        return chord >= 0.9 * (b.distanceFromStart - a.distanceFromStart)
     }
 
     /// Map POI waypoints to the nearest route points and capture their off-route distance.

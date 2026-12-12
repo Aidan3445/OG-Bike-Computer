@@ -70,7 +70,7 @@ extension Color {
 enum RouteLineLayout {
     static func nearBehind(_ viewDistance: Double) -> Double { viewDistance }
     static func nearAhead(_ viewDistance: Double) -> Double { viewDistance * 2.5 }
-    static let nearLineWidth: CGFloat = 6
+    static let nearLineWidth: CGFloat = 4
     static let farLineWidth: CGFloat = 3
     /// Solid colors dim the far line with opacity. The rainbow can't, since
     /// it's drawn in pieces and overlapping round caps would stack into darker
@@ -97,6 +97,9 @@ enum RouteRainbow {
     /// ridden. Meters per cycle is this divided by speed in m/s, which works
     /// out to 2.5 mi per rainbow at 20 mph and 5 mi at 10 mph.
     static let trailCycleConstant: Double = 35_972
+    /// 30 mph. Anything faster (a descent, a GPS spike, a train) counts as
+    /// this, so the colors can't race past.
+    static let trailMaxSpeed: Double = 13.4
 
     struct Vertex {
         var point: CGPoint
@@ -114,89 +117,71 @@ enum RouteRainbow {
         distance / routeWavelength(defaultZoom: defaultZoom)
     }
 
+    /// Where the rainbow starts on the color wheel. Random until a ride sets
+    /// it, then taken from the ride's start time so every ride starts on its
+    /// own color and keeps it if the app relaunches mid-ride.
+    private(set) static var hueOffset = Double.random(in: 0..<1)
+
+    static func setRideStart(_ date: Date) {
+        // Golden ratio spreads rides started close together far apart on the wheel.
+        hueOffset = (date.timeIntervalSinceReferenceDate * 0.618_033_988_75).truncatingRemainder(dividingBy: 1)
+    }
+
     /// `dimmed` is the far route line's color, darker but still opaque.
     static func color(cycle: Double, dimmed: Bool = false) -> Color {
-        var hue = cycle.truncatingRemainder(dividingBy: 1)
+        var hue = (cycle + hueOffset).truncatingRemainder(dividingBy: 1)
         if hue < 0 { hue += 1 }
         return Color(hue: hue, saturation: 0.85, brightness: dimmed ? 0.5 : 1)
     }
 
-    struct MapSegment {
+    /// Most stops one gradient gets. Longer lines take fewer hue steps per cycle.
+    static let maxGradientStops = 360
+
+    /// The rainbow as a gradient along a MapKit polyline, so the whole line is
+    /// one overlay. MapKit places stops by distance along the line, so each
+    /// hue step gets a stop where the line reaches it. `distances` and
+    /// `cycles` are per vertex and never decrease.
+    static func gradient(distances: [Double], cycles: [Double], dimmed: Bool = false) -> Gradient {
+        guard let first = distances.first, let last = distances.last, last > first,
+              let firstCycle = cycles.first, let lastCycle = cycles.last
+        else { return Gradient(colors: [color(cycle: cycles.first ?? 0, dimmed: dimmed)]) }
+
+        let stepsPerCycle = min(24, max(8, (Double(maxGradientStops) / max(lastCycle - firstCycle, 1)).rounded(.down)))
+        let length = last - first
+        var stops = [Gradient.Stop(color: color(cycle: firstCycle, dimmed: dimmed), location: 0)]
+        var k = (firstCycle * stepsPerCycle).rounded(.down) + 1
+        for i in 1..<min(distances.count, cycles.count) where cycles[i] > cycles[i - 1] {
+            let c0 = cycles[i - 1], c1 = cycles[i]
+            while k / stepsPerCycle < c1 {
+                let t = (k / stepsPerCycle - c0) / (c1 - c0)
+                let d = distances[i - 1] + (distances[i] - distances[i - 1]) * t
+                stops.append(Gradient.Stop(color: color(cycle: k / stepsPerCycle, dimmed: dimmed),
+                                           location: (d - first) / length))
+                k += 1
+            }
+        }
+        stops.append(Gradient.Stop(color: color(cycle: lastCycle, dimmed: dimmed), location: 1))
+        return Gradient(stops: stops)
+    }
+
+    /// A route stretch as one MapKit polyline with the rainbow along it.
+    struct GradientLine {
         let id: Int
         let coordinates: [CLLocationCoordinate2D]
-        let color: Color
+        let gradient: Gradient
     }
 
-    /// Solid-color polylines for MapKit, one per small step of hue. MapKit
-    /// doesn't lay a gradient along a polyline's length, so the fade is built
-    /// from steps small enough to read as smooth. Step `k` always covers the
-    /// same stretch of route, so it keeps its id, shape and color as the rider
-    /// moves and MapKit only has to add or drop pieces at the ends. Each piece
-    /// is clipped to `range`.
-    static func mapSegments(along points: [ProcessedPoint], steps: [Int], clampedTo range: ClosedRange<Double>,
-                            defaultZoom: Double, stepsPerCycle: Int, dimmed: Bool) -> [MapSegment] {
-        guard points.count >= 2 else { return [] }
-        let step = routeWavelength(defaultZoom: defaultZoom) / Double(stepsPerCycle)
-        return steps.compactMap { k in
-            let a = max(Double(k) * step, range.lowerBound)
-            let b = min(Double(k + 1) * step, range.upperBound)
-            guard b > a else { return nil }
-            var i = index(atOrBefore: a, in: points)
-            var coordinates = [coordinate(at: a, in: points, hint: &i)]
-            var j = i + 1
-            while j < points.count && points[j].distanceFromStart < b {
-                coordinates.append(points[j].coordinate)
-                j += 1
-            }
-            var h = min(max(j - 1, 0), points.count - 2)
-            coordinates.append(coordinate(at: b, in: points, hint: &h))
-            let hue = (Double(k) + 0.5) / Double(stepsPerCycle)
-            return MapSegment(id: k, coordinates: coordinates, color: color(cycle: hue, dimmed: dimmed))
-        }
-    }
-
-    private struct TrailKey: Equatable {
-        let start: Date?
-        let count: Int
-        let stepsPerCycle: Int
-    }
-
-    private static var trailSegmentsKey: TrailKey?
-    private static var cachedTrailSegments: [MapSegment] = []
-
-    /// Free-ride trail as MapKit polylines, one per small step of hue, thinned
-    /// to about 500 points like the canvas. Only rebuilt when the trail grows.
-    static func trailMapSegments(_ trail: [CLLocation], stepsPerCycle: Int = 24) -> [MapSegment] {
-        let key = TrailKey(start: trail.first?.timestamp, count: trail.count, stepsPerCycle: stepsPerCycle)
-        if key != trailSegmentsKey {
-            cachedTrailSegments = buildTrailMapSegments(trail, stepsPerCycle: stepsPerCycle)
-            trailSegmentsKey = key
-        }
-        return cachedTrailSegments
-    }
-
-    private static func buildTrailMapSegments(_ trail: [CLLocation], stepsPerCycle: Int) -> [MapSegment] {
-        guard trail.count >= 2 else { return [] }
-        let cycles = cycles(for: trail)
-        let every = max(1, trail.count / 500)
-        var indices = Array(Swift.stride(from: 0, to: trail.count, by: every))
-        if indices.last != trail.count - 1 { indices.append(trail.count - 1) }
-        let perCycle = Double(stepsPerCycle)
-        var segments: [MapSegment] = []
-        var coordinates = [trail[indices[0]].coordinate]
-        var step = Int((cycles[indices[0]] * perCycle).rounded(.down))
-        for i in indices.dropFirst() {
-            coordinates.append(trail[i].coordinate)
-            let next = Int((cycles[i] * perCycle).rounded(.down))
-            if next != step || i == trail.count - 1 {
-                segments.append(MapSegment(
-                    id: segments.count, coordinates: coordinates,
-                    color: color(cycle: (Double(step) + 0.5) / perCycle)))
-                coordinates = [trail[i].coordinate]
-                step = next
-            }
-        }
-        return segments
+    /// Route points `indices` as one rainbow line, colored by distance along the route.
+    static func routeLine(_ points: [ProcessedPoint], _ indices: ClosedRange<Int>, defaultZoom: Double,
+                          dimmed: Bool) -> GradientLine {
+        let slice = points[indices]
+        let distances = slice.map(\.distanceFromStart)
+        return GradientLine(
+            id: indices.lowerBound,
+            coordinates: slice.map(\.coordinate),
+            gradient: gradient(distances: distances,
+                               cycles: distances.map { routeCycle(at: $0, defaultZoom: defaultZoom) },
+                               dimmed: dimmed))
     }
 
     /// Index of the last point at or before `distance`, kept to a valid segment start.
@@ -207,17 +192,6 @@ enum RouteRainbow {
             if points[mid].distanceFromStart <= distance { lo = mid } else { hi = mid - 1 }
         }
         return min(lo, points.count - 2)
-    }
-
-    private static func coordinate(at distance: Double, in points: [ProcessedPoint],
-                                   hint i: inout Int) -> CLLocationCoordinate2D {
-        while i < points.count - 2 && points[i + 1].distanceFromStart < distance { i += 1 }
-        let a = points[i], b = points[i + 1]
-        let span = b.distanceFromStart - a.distanceFromStart
-        let t = span > 0 ? min(max((distance - a.distanceFromStart) / span, 0), 1) : 0
-        return CLLocationCoordinate2D(
-            latitude: a.coordinate.latitude + (b.coordinate.latitude - a.coordinate.latitude) * t,
-            longitude: a.coordinate.longitude + (b.coordinate.longitude - a.coordinate.longitude) * t)
     }
 
     private static var trailCycles: [Double] = []
@@ -238,8 +212,7 @@ enum RouteRainbow {
             let meters = b.distance(from: a)
             let dt = b.timestamp.timeIntervalSince(a.timestamp)
             let speed = b.speed >= 0 ? b.speed : (dt > 0 ? meters / dt : 0)
-            // Cap GPS spikes so one bad fix can't spin through the whole rainbow.
-            trailCycles.append(trailCycles[i - 1] + meters * min(speed, 25) / trailCycleConstant)
+            trailCycles.append(trailCycles[i - 1] + meters * min(speed, trailMaxSpeed) / trailCycleConstant)
         }
         return trailCycles
     }

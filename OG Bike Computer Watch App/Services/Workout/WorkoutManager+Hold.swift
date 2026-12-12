@@ -5,6 +5,7 @@
 
 import CoreLocation
 import HealthKit
+import WatchKit
 
 /// Holding a ride saves it as it stands so it can be continued later as
 /// the same ride. Checkpoints leave a held ride behind after a crash.
@@ -192,11 +193,18 @@ extension WorkoutManager {
 
     // MARK: - Checkpoints
 
+    /// Also saves whenever the screen dims or the app leaves it, since that's
+    /// when the map swaps renderers and memory has spiked into a crash.
     func startCheckpointTimer() {
-        checkpointTimer?.invalidate()
+        stopCheckpointTimer()
         guard let interval = ridePreferences.checkpointInterval.interval else { return }
         checkpointTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) {
             [weak self] _ in
+            self?.saveCheckpoint()
+        }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: WKApplication.willResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
             self?.saveCheckpoint()
         }
     }
@@ -204,6 +212,10 @@ extension WorkoutManager {
     func stopCheckpointTimer() {
         checkpointTimer?.invalidate()
         checkpointTimer = nil
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
+        resignActiveObserver = nil
     }
 
     /// Turns a checkpoint left by a crash into a held ride.

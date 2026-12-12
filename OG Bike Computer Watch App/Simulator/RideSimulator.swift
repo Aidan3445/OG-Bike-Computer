@@ -17,20 +17,37 @@ class RideSimulator: ObservableObject {
     @Published var playbackSpeed: Double = 2
 
     private(set) var track: SimGPXLoader.SimTrack?
+    private var syntheticStart: SyntheticRide?
+    private var synthetic: SyntheticRide?
+    private var syntheticOwed = 0.0
     private weak var workout: WorkoutManager?
     private var timer: Timer?
 
     let speedOptions: [Double] = [1, 2, 4, 8, 16, 32, 64]
 
-    var pointCount: Int { track?.locations.count ?? 0 }
-    var isLoaded: Bool { track != nil && pointCount >= 2 }
-    var trackName: String { track?.name ?? "—" }
+    var pointCount: Int { syntheticStart?.count ?? track?.locations.count ?? 0 }
+    var isLoaded: Bool { (track != nil || syntheticStart != nil) && pointCount >= 2 }
+    var trackName: String { syntheticStart.map { "Synthetic \($0.count / 3600) h" } ?? track?.name ?? "—" }
 
     func load(_ simTrack: SimGPXLoader.SimTrack) {
+        syntheticStart = nil
+        synthetic = nil
         track = simTrack
         currentPointIndex = 0
         progress = 0
         print("[Sim] Track loaded: \(simTrack.name), \(simTrack.locations.count) pts")
+    }
+
+    /// Plays a synthetic ride in place of a track. Starts at 64x, which runs
+    /// 10 hours in about 9 minutes.
+    func loadSynthetic(_ ride: SyntheticRide) {
+        track = nil
+        syntheticStart = ride
+        synthetic = ride
+        currentPointIndex = 0
+        progress = 0
+        playbackSpeed = 64
+        print("[Sim] Synthetic ride loaded, \(ride.count) pts")
     }
 
     func attach(to workout: WorkoutManager) {
@@ -38,6 +55,12 @@ class RideSimulator: ObservableObject {
     }
 
     func play() {
+        if synthetic != nil {
+            guard let workout else { return }
+            isPlaying = true
+            playSynthetic(workout: workout)
+            return
+        }
         guard let track = track, track.locations.count >= 2, let workout = workout else { return }
         isPlaying = true
         scheduleNext(track: track, workout: workout)
@@ -53,6 +76,7 @@ class RideSimulator: ObservableObject {
         pause()
         currentPointIndex = 0
         progress = 0
+        synthetic = syntheticStart
     }
 
     func cycleSpeed() {
@@ -62,7 +86,8 @@ class RideSimulator: ObservableObject {
         }
         playbackSpeed = speedOptions[(idx + 1) % speedOptions.count]
 
-        if isPlaying {
+        // The synthetic timer reads the speed every tick.
+        if isPlaying && synthetic == nil {
             timer?.invalidate()
             timer = nil
             guard let track = track, let workout = workout else { return }
@@ -82,6 +107,29 @@ class RideSimulator: ObservableObject {
         let enriched = enrichLocation(loc, speed: speed, course: computeCourse(at: currentPointIndex, in: track.locations))
         workout.simTrackHeartRate = track.heartRates[currentPointIndex]
         workout.processLocation(enriched)
+    }
+
+    /// Feeds the fixes owed every quarter second, so the map redraws a few
+    /// times a second however fast the ride plays, like it does on a real ride.
+    private func playSynthetic(workout: WorkoutManager) {
+        timer?.invalidate()
+        syntheticOwed = 0
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.syntheticOwed += self.playbackSpeed * 0.25
+            while self.syntheticOwed >= 1 {
+                self.syntheticOwed -= 1
+                guard let location = self.synthetic?.next() else {
+                    self.pause()
+                    print("[Sim] Playback complete")
+                    return
+                }
+                workout.simTrackHeartRate = nil
+                workout.processLocation(location)
+                self.currentPointIndex += 1
+            }
+            self.progress = Double(self.currentPointIndex) / Double(max(self.pointCount, 1))
+        }
     }
 
     // Schedule the next point using real timestamp gaps scaled by playback speed

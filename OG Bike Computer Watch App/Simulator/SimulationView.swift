@@ -18,6 +18,7 @@ struct SimulationView: View {
     @State private var simRoutes: [Route] = []
     @State private var selectedTrack: SimGPXLoader.SimTrack?
     @State private var isLoading = false
+    @State private var heldRideSaved = false
 
     var body: some View {
         List {
@@ -82,6 +83,30 @@ struct SimulationView: View {
                             }
                         }
                     }
+                }
+
+                Section {
+                    Button("10 h Free Ride") {
+                        selectedTrack = nil
+                        simulator.loadSynthetic(SyntheticRide(
+                            hours: 10, start: SyntheticRide.defaultStart(simTracks), startDate: Date()))
+                        workout.clearRoute()
+                        workout.startSimulation(activity: .cycling)
+                        simulator.attach(to: workout)
+                        simulator.play()
+                    }
+                    .font(.caption)
+                    Button(heldRideSaved ? "Held Ride Saved" : "Held 10 h Ride") {
+                        workout.makeSyntheticHeldRide(
+                            hours: 10, fallbackStart: SyntheticRide.defaultStart(simTracks))
+                        heldRideSaved = true
+                    }
+                    .font(.caption)
+                    .disabled(heldRideSaved || workout.rideStore?.heldRide != nil)
+                } header: {
+                    Text("Long Ride")
+                } footer: {
+                    Text("Held 10 h Ride saves a held ride ending here, to continue as a real ride. Needs no other held ride.")
                 }
 
                 // The simulator keeps its last track loaded, so check the pick too.

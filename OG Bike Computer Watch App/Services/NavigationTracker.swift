@@ -70,25 +70,37 @@ class NavigationTracker: ObservableObject {
     private var lastSearchIndex: Int = 0
     private var endpointLocation: CLLocation?
 
-    // Early-ride start bias: for the first 60s, if the rider started near the
-    // route's first point, disallow positioning beyond 5 miles (8047m) into
-    // the route (prevents loop routes from snapping to the near-end instead
-    // of the start).
-    private static let startProximityThreshold: Double = 402   // 1/4 mile in metres
-    private static let startBiasDistance: Double = 8047        // 5 miles in metres
-    private static let startBiasDuration: Double = 60          // seconds
     private static let wrongWayMinSpeed: Double = 2            // m/s, course is noise below this
     private static let wrongWayHeading: Double = 135           // degrees off the current leg
     private static let rightWayHeading: Double = 45            // degrees off the other leg
     private static let wrongWayMaxLegGap: Double = 60          // metres between the two legs
-    private var rideStartTime: Date?
-    private var startedNearRouteStart = false
+
+    // Ride progress: where the rider should be along the route is the last
+    // sure match plus the distance ridden since. Sections far from that lose,
+    // so a loop's start wins early in the ride and its finish wins late.
+    private struct ProgressBase {
+        var routeDistance: Double
+        /// Filled on the next update when the base comes from an anchor.
+        var riderDistance: Double?
+    }
+    /// Nil until the rider joins the route. Until then the start is favored.
+    private var progressBase: ProgressBase?
+    private static let progressSlack: Double = 150          // metres either side of the expected spot
+    private static let progressDriftRate: Double = 0.05     // GPS vs route distance drift per metre ridden
+    private static let progressWeight: Double = 0.5         // score per metre outside the window
+    private static let progressPenaltyCap: Double = 300
+    /// A single pass inside `candidateRadius` spans about this much route at most.
+    /// A wider section is a tangle (tight laps, switchbacks), so its match isn't sure.
+    private static let sureSectionSpan: Double = 600
 
     // Section jump confirmation: tracks sustained match to a different route section
     private var jumpCandidate: (segmentIndex: Int, sampleCount: Int)?
     private let jumpConfirmationThreshold = 4 // consecutive samples before jumping (~4s at 1Hz)
 
     func load(_ processedRoute: ProcessedRoute) {
+        // Swapping routes while off route stays off route until the rider is
+        // within the rejoin distance of the new one.
+        let carryOffRoute = isOffRoute
         route = processedRoute
         turnMode = processedRoute.hasWaypoints ? .provided : .calculated
         lastSearchIndex = 0
@@ -96,14 +108,14 @@ class NavigationTracker: ObservableObject {
         distanceToNextTurn = 0
         nextTurn = nil
         currentSegmentIndex = 0
-        isOffRoute = false
+        isOffRoute = carryOffRoute
         isRouteComplete = false
         distanceRemaining = processedRoute.totalDistance
         currentBearing = processedRoute.points.first?.bearingToNext ?? 0
         distanceToEndpoint = 0
         canCompleteRoute = false
         hasJoinedRoute = false
-        wasOffRoute = false
+        wasOffRoute = carryOffRoute
         lastPassedTurn = nil
         missedTurn = nil
         offRouteLocation = nil
@@ -111,10 +123,9 @@ class NavigationTracker: ObservableObject {
         bearingToRoute = 0
         rejoinCandidates = []
         jumpCandidate = nil
-        offRouteSampleCount = 0
+        offRouteSampleCount = carryOffRoute ? offRouteGraceSamples : 0
         driftingSampleCount = 0
-        rideStartTime = Date()
-        startedNearRouteStart = false
+        progressBase = nil
 
         if let last = processedRoute.points.last {
             endpointLocation = CLLocation(
@@ -126,48 +137,23 @@ class NavigationTracker: ObservableObject {
     func anchorToLocation(_ location: CLLocation) {
         guard let route = route, route.points.count >= 2 else { return }
 
-        // Check whether the rider is starting near the route's first point.
-        let routeStart = CLLocation(
-            latitude: route.points[0].coordinate.latitude,
-            longitude: route.points[0].coordinate.longitude)
-        let distanceFromStart = location.distance(from: routeStart)
-        startedNearRouteStart = distanceFromStart <= NavigationTracker.startProximityThreshold
+        // With no progress yet the start is favored, so standing between a
+        // loop's start and finish anchors at the start.
+        progressBase = nil
+        let found = scoredSections(location: location, route: route, riderDistance: 0)
+        let best = found.sections.first.map { (index: $0.index, distance: $0.gpsDist) } ?? found.nearest
 
-        var bestIndex = 0
-        var bestDistance = Double.greatestFiniteMagnitude
-
-        for i in 0..<route.points.count {
-            let point = route.points[i]
-
-            // During anchor, if near the start, skip any point beyond the
-            // start-bias distance so we never initially land past 5 miles.
-            if startedNearRouteStart && point.distanceFromStart > NavigationTracker.startBiasDistance {
-                continue
-            }
-
-            let pointLoc = CLLocation(
-                latitude: point.coordinate.latitude,
-                longitude: point.coordinate.longitude)
-            let dist = location.distance(from: pointLoc)
-            if dist < bestDistance {
-                bestDistance = dist
-                bestIndex = i
-            }
-        }
-
-        lastSearchIndex = bestIndex
-        currentSegmentIndex = bestIndex
-        distanceAlongRoute = route.points[bestIndex].distanceFromStart
+        lastSearchIndex = best.index
+        currentSegmentIndex = best.index
+        distanceAlongRoute = route.points[best.index].distanceFromStart
         distanceRemaining = route.totalDistance - distanceAlongRoute
 
-        if bestDistance <= offRouteThreshold {
+        if best.distance <= offRouteThreshold {
             hasJoinedRoute = true
+            progressBase = ProgressBase(routeDistance: distanceAlongRoute, riderDistance: nil)
         }
 
-        print("[Nav] Anchored to segment \(bestIndex) "
-            + "(\(Int(distanceAlongRoute))m along, "
-            + "\(Int(bestDistance))m away)"
-            + (startedNearRouteStart ? " [start-bias active]" : ""))
+        DiagnosticsLog.event("Route", "anchored segment=\(best.index) along=\(Int(distanceAlongRoute))m away=\(Int(best.distance))m sections=\(found.sections.map { "\(Int($0.routeDist))m" }.joined(separator: ",")) joined=\(hasJoinedRoute) offRoute=\(isOffRoute)")
     }
 
     func reset() {
@@ -198,8 +184,7 @@ class NavigationTracker: ObservableObject {
         jumpCandidate = nil
         offRouteSampleCount = 0
         driftingSampleCount = 0
-        rideStartTime = nil
-        startedNearRouteStart = false
+        progressBase = nil
     }
 
     private func logRouteState(_ change: String, location: CLLocation, nearest: Double,
@@ -210,10 +195,13 @@ class NavigationTracker: ObservableObject {
     func update(location: CLLocation, riderDistance: Double = 0) -> TurnAlert? {
         guard let route = route, route.points.count >= 2 else { return nil }
 
-        var (nearestIndex, nearestDistance) = findNearest(
-            location: location,
-            in: route
-        )
+        if progressBase != nil && progressBase?.riderDistance == nil {
+            progressBase?.riderDistance = riderDistance
+        }
+
+        let match = findNearest(location: location, in: route, riderDistance: riderDistance)
+        var nearestIndex = match.index
+        var nearestDistance = match.distance
 
         if nearestDistance > rejoinThreshold,
            let segment = nearestSegmentAround(location: location, route: route),
@@ -244,9 +232,13 @@ class NavigationTracker: ObservableObject {
         currentSegmentIndex = nearestIndex
 
         // Off-route transition detection
+        let rejoined = !isOffRoute && wasOffRoute
         if isOffRoute && !wasOffRoute {
             offRouteLocation = location
             missedTurn = findMissedTurn(at: location, in: route)
+            if progressBase != nil {
+                progressBase = ProgressBase(routeDistance: distanceAlongRoute, riderDistance: riderDistance)
+            }
             logRouteState("off route", location: location, nearest: nearestDistance,
                           index: nearestIndex, riderDistance: riderDistance,
                           extra: "missed=\(missedTurn.map { "\($0.index)" } ?? "none")")
@@ -297,6 +289,14 @@ class NavigationTracker: ObservableObject {
 
         distanceRemaining = route.totalDistance - distanceAlongRoute
         currentBearing = route.points[nearestIndex].bearingToNext
+
+        let joinedNow = progressBase == nil && hasJoinedRoute
+        if joinedNow || rejoined || (match.isSure && nearestDistance <= driftingThreshold) {
+            if joinedNow || rejoined {
+                DiagnosticsLog.event("Route", "progress base along=\(Int(distanceAlongRoute))m rider=\(Int(riderDistance))m \(joinedNow ? "joined" : "rejoined")")
+            }
+            progressBase = ProgressBase(routeDistance: distanceAlongRoute, riderDistance: riderDistance)
+        }
 
         if let endpoint = endpointLocation {
             distanceToEndpoint = location.distance(from: endpoint)
@@ -477,15 +477,38 @@ class NavigationTracker: ObservableObject {
         return best
     }
 
-    private func findNearest(
+    private struct Section {
+        let index: Int
+        let gpsDist: Double
+        let routeDist: Double
+        /// Route distance the section's nearby points cover.
+        let span: Double
+        let score: Double
+    }
+
+    /// Route distances the rider could be at, from the distance ridden since
+    /// the progress base. Off route they could rejoin anywhere from where they
+    /// left up to as far as they've ridden since.
+    private func progressWindow(riderDistance: Double) -> ClosedRange<Double> {
+        let slack = NavigationTracker.progressSlack
+        guard let base = progressBase else { return -slack...slack }
+        let ridden = max(0, riderDistance - (base.riderDistance ?? riderDistance))
+        let widened = slack + ridden * NavigationTracker.progressDriftRate
+        let expected = base.routeDistance + ridden
+        let low = isOffRoute ? base.routeDistance : expected
+        return (low - widened)...(expected + widened)
+    }
+
+    /// Route points within `candidateRadius`, grouped into sections by route
+    /// distance and scored, best first. Also returns the closest point overall.
+    private func scoredSections(
         location: CLLocation,
-        in route: ProcessedRoute
-    ) -> (index: Int, distance: Double) {
+        route: ProcessedRoute,
+        riderDistance: Double
+    ) -> (sections: [Section], nearest: (index: Int, distance: Double)) {
         let riderCourse = location.course
         let currentRouteDist = route.points[max(0, min(currentSegmentIndex, route.points.count - 1))].distanceFromStart
-        let refine: (Int, Double) -> Double = { idx, fallback in
-            self.refinedSegmentDistance(index: idx, fallback: fallback, location: location, route: route)
-        }
+        let window = progressWindow(riderDistance: riderDistance)
 
         // Phase 1: Gather all route points within candidateRadius
         struct Candidate {
@@ -514,14 +537,7 @@ class NavigationTracker: ObservableObject {
             }
         }
 
-        // No candidates within radius — return global nearest
-        if candidates.isEmpty {
-            if !hasJoinedRoute && globalBestDist <= offRouteThreshold {
-                hasJoinedRoute = true
-            }
-            jumpCandidate = nil
-            return (globalBestIndex, refine(globalBestIndex, globalBestDist))
-        }
+        guard !candidates.isEmpty else { return ([], (globalBestIndex, globalBestDist)) }
 
         // Phase 2: Cluster candidates by route distance
         candidates.sort { route.points[$0.index].distanceFromStart < route.points[$1.index].distanceFromStart }
@@ -542,14 +558,7 @@ class NavigationTracker: ObservableObject {
         clusters.append(currentCluster)
 
         // Phase 3: Score each cluster's best representative
-        struct ScoredCluster {
-            let index: Int
-            let gpsDist: Double
-            let score: Double
-            let routeDist: Double
-        }
-
-        var scored: [ScoredCluster] = []
+        var scored: [Section] = []
 
         for cluster in clusters {
             let best = cluster.min(by: { $0.gpsDist < $1.gpsDist })!
@@ -579,25 +588,51 @@ class NavigationTracker: ObservableObject {
                 }
             }
 
-            // Start bias (heavy penalty): for the first 60s when the rider
-            // began near the route start, strongly prefer the early part of
-            // the route to prevent loop routes from snapping to the end.
-            if startedNearRouteStart,
-               let startTime = rideStartTime,
-               Date().timeIntervalSince(startTime) < NavigationTracker.startBiasDuration,
-               point.distanceFromStart > NavigationTracker.startBiasDistance {
-                score += 500.0
-            }
+            // Ride progress (0-300): outweighs GPS and heading, so a pass of
+            // the same streets from another part of the route can't win.
+            let outside = max(window.lowerBound - point.distanceFromStart,
+                              point.distanceFromStart - window.upperBound, 0)
+            score += min(outside * NavigationTracker.progressWeight, NavigationTracker.progressPenaltyCap)
 
-            scored.append(ScoredCluster(
+            let span = route.points[cluster.last!.index].distanceFromStart
+                - route.points[cluster.first!.index].distanceFromStart
+            scored.append(Section(
                 index: best.index,
                 gpsDist: best.gpsDist,
-                score: score,
-                routeDist: point.distanceFromStart))
+                routeDist: point.distanceFromStart,
+                span: span,
+                score: score))
         }
 
         scored.sort { $0.score < $1.score }
-        let winner = scored[0]
+        return (scored, (globalBestIndex, globalBestDist))
+    }
+
+    /// `isSure` means there was only one section to pick, so the match can
+    /// re-base ride progress.
+    private func findNearest(
+        location: CLLocation,
+        in route: ProcessedRoute,
+        riderDistance: Double
+    ) -> (index: Int, distance: Double, isSure: Bool) {
+        let currentRouteDist = route.points[max(0, min(currentSegmentIndex, route.points.count - 1))].distanceFromStart
+        let refine: (Int, Double) -> Double = { idx, fallback in
+            self.refinedSegmentDistance(index: idx, fallback: fallback, location: location, route: route)
+        }
+
+        let found = scoredSections(location: location, route: route, riderDistance: riderDistance)
+        let scored = found.sections
+
+        // Nothing within candidateRadius, so take the closest point overall.
+        guard let winner = scored.first else {
+            if !hasJoinedRoute && found.nearest.distance <= offRouteThreshold {
+                hasJoinedRoute = true
+            }
+            jumpCandidate = nil
+            return (found.nearest.index, refine(found.nearest.index, found.nearest.distance), false)
+        }
+
+        let isSure = scored.count == 1 && winner.span <= NavigationTracker.sureSectionSpan
         let sections = scored.map { (index: $0.index, gpsDist: $0.gpsDist, routeDist: $0.routeDist) }
 
         // Pre-join: accept immediately
@@ -606,14 +641,16 @@ class NavigationTracker: ObservableObject {
                 hasJoinedRoute = true
             }
             jumpCandidate = nil
-            return (winner.index, refine(winner.index, winner.gpsDist))
+            return (winner.index, refine(winner.index, winner.gpsDist), isSure)
         }
 
         if let flip = wrongWayCorrection(location: location, sections: sections, currentRouteDist: currentRouteDist, in: route) {
             jumpCandidate = nil
+            // Riding direction settles which leg this is, so progress follows it.
+            progressBase = ProgressBase(routeDistance: flip.routeDist, riderDistance: riderDistance)
             print("[Nav] Wrong way on index \(currentSegmentIndex), "
                 + "snapped to opposite leg at index \(flip.index) (dist=\(Int(flip.routeDist))m)")
-            return (flip.index, refine(flip.index, flip.gpsDist))
+            return (flip.index, refine(flip.index, flip.gpsDist), false)
         }
 
         // Phase 4: Section jump confirmation
@@ -623,7 +660,7 @@ class NavigationTracker: ObservableObject {
         if isSameSection || isForwardProgress {
             // Same section or moving forward along route — accept immediately
             jumpCandidate = nil
-            return (winner.index, refine(winner.index, winner.gpsDist))
+            return (winner.index, refine(winner.index, winner.gpsDist), isSure)
         }
 
         // Backward jump to different section — require confirmation
@@ -637,7 +674,7 @@ class NavigationTracker: ObservableObject {
                     print("[Nav] Section jump to index \(winner.index) "
                         + "(dist=\(Int(winner.routeDist))m) "
                         + "confirmed after \(newCount) samples")
-                    return (winner.index, refine(winner.index, winner.gpsDist))
+                    return (winner.index, refine(winner.index, winner.gpsDist), isSure)
                 } else {
                     jumpCandidate = (segmentIndex: winner.index, sampleCount: newCount)
                 }
@@ -651,12 +688,12 @@ class NavigationTracker: ObservableObject {
 
         // While confirming, stay on current section if possible
         if let fallback = scored.first(where: { abs($0.routeDist - currentRouteDist) < clusterGap }) {
-            return (fallback.index, refine(fallback.index, fallback.gpsDist))
+            return (fallback.index, refine(fallback.index, fallback.gpsDist), false)
         }
 
         // No current-section cluster (drifted away) — accept jump immediately
         jumpCandidate = nil
-        return (winner.index, refine(winner.index, winner.gpsDist))
+        return (winner.index, refine(winner.index, winner.gpsDist), isSure)
     }
 
     // On out and back routes the rider can get matched to the leg going the

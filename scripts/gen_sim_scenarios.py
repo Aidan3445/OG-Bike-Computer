@@ -1,6 +1,7 @@
 """Writes route and ride GPX pairs for replaying nav edge cases in the watch sim.
 
-Run from the repo root:  python3 -I scripts/gen_sim_scenarios.py
+Run from the repo root:  python3 -I scripts/gen_sim_scenarios.py [group ...]
+Groups: nav, loop. No group writes them all.
 
 Everything goes to the watch app's SimulatedRides/ folder, which gets bundled.
 Files ending in _route.gpx show up as nav routes in the sim picker, the rest as
@@ -9,6 +10,7 @@ rides to replay.
 
 import math
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 
 ORIGIN = (41.90, -87.70)
@@ -117,8 +119,10 @@ def route(file_name, name, points):
     write_gpx(os.path.join(SIM_DIR, file_name), name, points, timed=False)
 
 
-def ride(file_name, name, vertices):
-    write_gpx(os.path.join(SIM_DIR, file_name), name, walk(vertices), timed=True)
+def ride(file_name, name, vertices, stand_seconds=0):
+    """Stands still at the first vertex for `stand_seconds`, then rides."""
+    points = [vertices[0]] * stand_seconds + walk(vertices)
+    write_gpx(os.path.join(SIM_DIR, file_name), name, points, timed=True)
 
 
 def winding_vertices():
@@ -163,7 +167,7 @@ def winding_vertices():
     return v
 
 
-def main():
+def nav_scenarios():
     # Straight: a sparse 6 km out leg, then a dense return leg 150 m north.
     out_leg = [(x, 0.0) for x in range(0, 6001, 1500)]
     back_leg = densify([(6000.0, 150.0), (0.0, 150.0)], 20)
@@ -203,6 +207,45 @@ def main():
     winding = winding_vertices()
     route("sim_winding_route.gpx", "Sim Winding", densify(winding, 25))
     ride("sim_winding.gpx", "Sim Winding", winding)
+
+
+def loop_scenarios():
+    """Routes that pass the same spot more than once, for matching by ride
+    progress, plus a ride that leaves the loop for testing a route swap."""
+    # A 1.8 km loop whose finish stops 12 m short of the start, like a drawn loop.
+    loop = [(500.0, 400.0), (1100.0, 400.0), (1100.0, 700.0), (500.0, 700.0), (500.0, 412.0)]
+    route("sim_loop_route.gpx", "Sim Loop", densify(loop, 25))
+    # Stands 14 m from the start and 11 m from the finish, then rides the loop.
+    ride("sim_loop_start.gpx", "Sim Loop beside start",
+         [(489.0, 409.0)] + loop, stand_seconds=15)
+    # Stands beside the middle of the third side, then rides to the finish.
+    ride("sim_loop_part_way.gpx", "Sim Loop part way",
+         [(800.0, 712.0), (800.0, 700.0), (500.0, 700.0), (500.0, 412.0)], stand_seconds=10)
+    # Rides half the first side, then leaves south for 2 km.
+    ride("sim_loop_ride_off.gpx", "Sim Loop ride off",
+         [(500.0, 400.0), (800.0, 400.0), (800.0, -1600.0)])
+
+    # The same street ridden twice in the same direction.
+    double = [(500.0, 1000.0), (1300.0, 1000.0), (1300.0, 1250.0), (300.0, 1250.0),
+              (300.0, 1000.0), (500.0, 1000.0), (1300.0, 1000.0), (1800.0, 1000.0)]
+    route("sim_double_pass_route.gpx", "Sim Double Pass", densify(double, 25))
+    ride("sim_double_pass.gpx", "Sim Double Pass", double)
+
+    # Five laps of a 1 km square mapped into the middle of the route.
+    laps = [(1500.0, 400.0), (2000.0, 400.0)]
+    for _ in range(5):
+        laps += [(2250.0, 400.0), (2250.0, 650.0), (2000.0, 650.0), (2000.0, 400.0)]
+    laps += [(2000.0, 150.0), (1500.0, 150.0)]
+    route("sim_laps_route.gpx", "Sim Five Laps", densify(laps, 25))
+    ride("sim_laps.gpx", "Sim Five Laps", laps)
+
+
+GROUPS = {"nav": nav_scenarios, "loop": loop_scenarios}
+
+
+def main():
+    for group in sys.argv[1:] or GROUPS:
+        GROUPS[group]()
 
 
 if __name__ == "__main__":
