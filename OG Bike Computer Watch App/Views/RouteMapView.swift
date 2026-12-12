@@ -532,10 +532,9 @@ private struct BreadcrumbMapView: View {
                             style: .roundedLine(RouteLineLayout.farLineWidth))
             }
 
-            // Completed portion, all points, covering the thin line under it
-            if segIdx > 0 {
-                let behindCoords = points[0...segIdx].map(\.coordinate)
-                MapPolyline(coordinates: behindCoords)
+            // Completed portion, covering the thin line under it
+            ForEach(RouteLineMapCache.ridden(for: processed, through: segIdx)) { piece in
+                MapPolyline(coordinates: piece.coordinates)
                     .stroke(Color.riddenRoute, style: .roundedLine(RouteLineLayout.nearLineWidth))
             }
 
@@ -653,10 +652,18 @@ private extension CLLocationCoordinate2D {
 /// Route-line geometry for the MapKit breadcrumb, kept between renders. The
 /// map re-renders on every heading and location update, but these only change
 /// with the route, the zoom, or the rider's segment.
+///
+/// MapKit swaps out a polyline whose points change, and the new one can land
+/// on top of the others for a frame. Lines that change less often flicker less
+/// where the route overlaps itself.
 private enum RouteLineMapCache {
     private static var coordinatesKey: [Double] = []
     private static var cachedCoordinates: [CLLocationCoordinate2D] = []
+    private static var riddenKey: [Double] = []
+    private static var riddenDone: [RiddenPiece] = []
+    private static let riddenPieceSize = 50
     private static var farKey: [Double] = []
+    private static var farAnchor = 0
     private static var cachedFar: [RouteRainbow.GradientLine] = []
     private static var nearKey: [Double] = []
     private static var cachedNear: [RouteRainbow.GradientLine] = []
@@ -672,6 +679,34 @@ private enum RouteLineMapCache {
             coordinatesKey = k
         }
         return cachedCoordinates
+    }
+
+    struct RiddenPiece: Identifiable {
+        let id: Int
+        let coordinates: [CLLocationCoordinate2D]
+    }
+
+    /// The ridden part of the route in pieces of `riddenPieceSize` segments.
+    /// A finished piece never changes, so only the one behind the rider redraws.
+    static func ridden(for route: ProcessedRoute, through segmentIndex: Int) -> [RiddenPiece] {
+        let k = key(route)
+        if k != riddenKey {
+            riddenDone = []
+            riddenKey = k
+        }
+        let points = route.points
+        let n = riddenPieceSize
+        let done = segmentIndex / n
+        if riddenDone.count > done {
+            riddenDone.removeLast(riddenDone.count - done)
+        }
+        while riddenDone.count < done {
+            let start = riddenDone.count * n
+            riddenDone.append(RiddenPiece(id: start, coordinates: points[start...(start + n)].map(\.coordinate)))
+        }
+        let tailStart = done * n
+        guard segmentIndex > tailStart else { return riddenDone }
+        return riddenDone + [RiddenPiece(id: tailStart, coordinates: points[tailStart...segmentIndex].map(\.coordinate))]
     }
 
     /// Last point of the thick stretch ahead: the first one past it, so the
@@ -696,14 +731,20 @@ private enum RouteLineMapCache {
     /// Thin rainbow past the thick stretch, for every piece of route that
     /// passes within a couple of screens of the rider. That includes switchbacks
     /// and loops that come back near you much later in the route.
+    ///
+    /// Rebuilt only once the rider is `rebuildEvery` past where it was last
+    /// built, with the radius widened by the same amount to cover the gap.
+    /// The thick line ahead covers the far line where they overlap.
     static func rainbowFar(for route: ProcessedRoute, segmentIndex: Int, viewDistance: Double,
                            defaultZoom: Double) -> [RouteRainbow.GradientLine] {
-        let k = key(route, viewDistance, defaultZoom, Double(segmentIndex))
-        if k != farKey {
-            let points = route.points
+        let k = key(route, viewDistance, defaultZoom)
+        let points = route.points
+        let rebuildEvery = viewDistance / 2
+        if k != farKey || segmentIndex < farAnchor
+            || points[segmentIndex].distanceFromStart - points[farAnchor].distanceFromStart > rebuildEvery {
             let routeEnd = points.last?.distanceFromStart ?? 0
             let nearEnd = min(points[segmentIndex].distanceFromStart + RouteLineLayout.nearAhead(viewDistance), routeEnd)
-            let radius = viewDistance * 2
+            let radius = viewDistance * 2 + rebuildEvery
 
             // Flat meters around the rider's segment, plenty accurate at this scale.
             let center = points[segmentIndex].coordinate
@@ -740,6 +781,7 @@ private enum RouteLineMapCache {
                 RouteRainbow.routeLine(points, $0, defaultZoom: defaultZoom, dimmed: true)
             }
             farKey = k
+            farAnchor = segmentIndex
         }
         return cachedFar
     }
